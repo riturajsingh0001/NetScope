@@ -110,7 +110,7 @@ Analyze `.pcap` and `.pcapng` files directly in your browser — no server, no u
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/netscope.git
+git clone https://github.com/riturajsingh0001/NetScope.git
 cd netscope
 
 # Start a local server
