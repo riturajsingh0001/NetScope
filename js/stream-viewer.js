@@ -26,19 +26,19 @@ class StreamViewer {
 
     // Extract TCP/UDP payload from raw packet data
     const extractPayload = (rawData, p) => {
-      if (!rawData || rawData.length < 34) return null; // minimum Eth(14) + IP(20)
+      const linkHeaderLen = (p._linkHeaderLen !== undefined) ? p._linkHeaderLen : 14;
+      if (!rawData || rawData.length < linkHeaderLen + 20) return null;
       try {
-        // Ethernet header is 14 bytes
-        const ethHeaderLen = 14;
         // IP header length from IHL field
-        const ipVersionIHL = rawData[ethHeaderLen];
+        const ipVersionIHL = rawData[linkHeaderLen];
         const ipHeaderLen = (ipVersionIHL & 0x0f) * 4;
-        const ipTotalLength = (rawData[ethHeaderLen + 2] << 8) | rawData[ethHeaderLen + 3];
+        if (ipHeaderLen < 20) return null;
+        const ipTotalLength = (rawData[linkHeaderLen + 2] << 8) | rawData[linkHeaderLen + 3];
         
         let transportHeaderLen = 0;
         if (p.protocol === 'TCP' || p.protocol === 'HTTP' || p.protocol === 'TLS') {
           // TCP data offset from byte 12 of TCP header
-          const tcpStart = ethHeaderLen + ipHeaderLen;
+          const tcpStart = linkHeaderLen + ipHeaderLen;
           if (rawData.length <= tcpStart + 12) return null;
           transportHeaderLen = ((rawData[tcpStart + 12] >> 4) & 0x0f) * 4;
         } else if (p.protocol === 'UDP') {
@@ -47,8 +47,8 @@ class StreamViewer {
           return null;
         }
         
-        const payloadStart = ethHeaderLen + ipHeaderLen + transportHeaderLen;
-        const payloadEnd = Math.min(rawData.length, ethHeaderLen + ipTotalLength);
+        const payloadStart = linkHeaderLen + ipHeaderLen + transportHeaderLen;
+        const payloadEnd = Math.min(rawData.length, linkHeaderLen + ipTotalLength);
         
         if (payloadStart >= payloadEnd) return null;
         return rawData.slice(payloadStart, payloadEnd);

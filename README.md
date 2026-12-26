@@ -111,16 +111,24 @@ Analyze `.pcap` and `.pcapng` files directly in your browser — no server, no u
 ```bash
 # Clone the repository
 git clone https://github.com/riturajsingh0001/NetScope.git
-cd netscope
+cd NetScope
 
-# Start a local server
+# Start a local server (Node.js or Python)
 npx serve -p 3000
+# or: python -m http.server 3000
 
 # Open in browser
 # http://localhost:3000
 ```
 
 Alternatively, you can use any static file server — or simply open `index.html` in your browser (some features like file drag-and-drop work best with a proper server).
+
+### Sample Captures
+Ready-to-use `.pcap` / `.pcapng` captures are included in `test files/` (such as `sample_suspicious_traffic.pcap`, `malware_exec.pcap`, and `ETH_IPv4_TCP_syn.pcap`), or you can generate a fresh suspicious capture with:
+
+```bash
+python generate_sample.py
+```
 
 ### No Installation Required
 This is a **100% client-side application**. Your files never leave your browser. There is no backend, no API calls, no data collection.
@@ -130,9 +138,11 @@ This is a **100% client-side application**. Your files never leave your browser.
 ## 📂 Project Structure
 
 ```
-netscope/
+NetScope/
 ├── index.html                  # Main HTML file
 ├── styles.css                  # Cybersecurity-themed CSS
+├── generate_sample.py          # Script to generate sample suspicious PCAPs
+├── test files/                 # Sample .pcap / .pcapng captures for testing
 └── js/
     ├── app.js                  # Main application logic & UI
     ├── pcap-parser.js          # PCAP binary format parser
@@ -178,10 +188,10 @@ No npm packages. No build step. No bundler. Just clean, hand-crafted JavaScript.
 
 | Layer | Protocols |
 |---|---|
-| Data Link | Ethernet II |
+| Data Link | Ethernet II, Linux Cooked Capture (SLL), BSD Loopback, Raw IP |
 | Network | IPv4, ARP |
 | Transport | TCP, UDP, ICMP |
-| Application | HTTP, DNS, TLS (detection) |
+| Application | HTTP, DNS |
 
 ---
 

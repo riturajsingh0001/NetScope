@@ -136,10 +136,11 @@
     /**
      * Decode a raw packet from a Uint8Array.
      *
-     * @param {Uint8Array} packetData  Raw packet bytes (starting at Ethernet).
+     * @param {Uint8Array} packetData  Raw packet bytes.
+     * @param {number}     [linkType=1] PCAP link-layer type (1=Ethernet, 101=Raw IP, 0=Loopback, 113=Linux SLL).
      * @returns {object}  Structured decode result.
      */
-    decode(packetData) {
+    decode(packetData, linkType = 1) {
       // Initialise the result object with safe defaults.
       const result = {
         layers: [],
@@ -151,11 +152,25 @@
         dstPort: null,
         length: packetData.length,
         info: '',
+        _linkHeaderLen: 0,
       };
 
       try {
-        // We always expect an Ethernet frame first.
-        this._decodeEthernet(packetData, 0, result);
+        switch (linkType) {
+          case 101: // Raw IP
+            this._decodeRawIP(packetData, 0, result);
+            break;
+          case 0: // BSD Loopback / Null
+            this._decodeLoopback(packetData, 0, result);
+            break;
+          case 113: // Linux Cooked Capture (SLL)
+            this._decodeLinuxSLL(packetData, 0, result);
+            break;
+          case 1: // Ethernet II (default)
+          default:
+            this._decodeEthernet(packetData, 0, result);
+            break;
+        }
       } catch (err) {
         // Gracefully attach whatever we managed to parse.
         result.summary = result.summary || 'Malformed packet';
@@ -204,6 +219,7 @@
       result.srcIP = srcMac;
       result.dstIP = dstMac;
 
+      result._linkHeaderLen = 14;
       const nextOffset = offset + 14;
 
       // Dispatch to the appropriate network-layer decoder.
@@ -225,6 +241,68 @@
           result.summary = `${srcMac} → ${dstMac} [EtherType ${hex16(etherType)}]`;
           result.info = `Unknown EtherType ${hex16(etherType)}`;
           break;
+      }
+    }
+
+    /**
+     * Parse Raw IP (linkType = 101).
+     */
+    _decodeRawIP(buf, offset, result) {
+      if (buf.length < offset + 1) {
+        throw new Error('Packet too short for Raw IP');
+      }
+      result._linkHeaderLen = 0;
+      const version = (buf[offset] >> 4) & 0x0f;
+      if (version === 4) {
+        this._decodeIPv4(buf, offset, result);
+      } else if (version === 6) {
+        result.protocol = 'IPv6';
+        result.summary = 'IPv6 packet';
+        result.info = 'IPv6 packet (detailed decode not implemented)';
+      } else {
+        throw new Error(`Unsupported IP version ${version}`);
+      }
+    }
+
+    /**
+     * Parse BSD Loopback / Null (linkType = 0, 4-byte AF header).
+     */
+    _decodeLoopback(buf, offset, result) {
+      if (buf.length < offset + 4) {
+        throw new Error('Packet too short for Loopback header');
+      }
+      result._linkHeaderLen = 4;
+      const afLE = buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24);
+      const afBE = readU32(buf, offset);
+      if (afLE === 2 || afBE === 2) {
+        this._decodeIPv4(buf, offset + 4, result);
+      } else {
+        result.protocol = 'IPv6';
+        result.summary = 'Loopback non-IPv4 packet';
+        result.info = 'Loopback packet (non-IPv4)';
+      }
+    }
+
+    /**
+     * Parse Linux Cooked Capture SLL (linkType = 113, 16-byte header).
+     */
+    _decodeLinuxSLL(buf, offset, result) {
+      if (buf.length < offset + 16) {
+        throw new Error('Packet too short for Linux SLL header');
+      }
+      result._linkHeaderLen = 16;
+      const etherType = readU16(buf, offset + 14);
+      const etherTypeName = ETHER_TYPES[etherType] || `Unknown (${hex16(etherType)})`;
+      result.layers.push({
+        name: 'Linux SLL',
+        fields: { etherType: hex16(etherType), etherTypeName },
+      });
+      const nextOffset = offset + 16;
+      if (etherType === 0x0800) this._decodeIPv4(buf, nextOffset, result);
+      else if (etherType === 0x0806) this._decodeARP(buf, nextOffset, result);
+      else {
+        result.protocol = etherTypeName;
+        result.info = `Linux SLL EtherType ${hex16(etherType)}`;
       }
     }
 
@@ -306,6 +384,9 @@
       const version = (versionIHL >> 4) & 0x0f;
       const ihl = versionIHL & 0x0f; // in 32-bit words
       const headerLength = ihl * 4; // in bytes
+      if (ihl < 5 || buf.length < offset + headerLength) {
+        throw new Error('Invalid or truncated IPv4 header length');
+      }
 
       const dscpEcn = buf[offset + 1];
       const dscp = (dscpEcn >> 2) & 0x3f;
@@ -597,6 +678,7 @@
 
           if ((len & 0xc0) === 0xc0) {
             // Pointer: next byte combined with lower 6 bits gives offset from dnsStart.
+            if (currentPos + 1 >= buf.length) break;
             if (!jumped) returnPos = currentPos + 2;
             const pointerOffset = ((len & 0x3f) << 8) | buf[currentPos + 1];
             currentPos = dnsStart + pointerOffset;

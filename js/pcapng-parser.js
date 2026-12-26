@@ -173,16 +173,20 @@
 
       while (offset + 12 <= totalLength) {
         // ─ Read block header ──────────────────────────────────────────
-        // The SHB block type is endianness-independent (palindrome), so
-        // reading it as big-endian first is safe for detection purposes.
+        // The SHB block type (0x0A0D0D0A) is a palindrome, so it reads the
+        // same in both byte orders. If this block is an SHB, detect byte
+        // order from its Byte-Order Magic *before* reading blockTotalLength.
         const rawBlockType = view.getUint32(offset, littleEndian);
+        if (rawBlockType === BLOCK_TYPE_SHB) {
+          ({ littleEndian, versionMajor, versionMinor } =
+            this._parseSHB(view, offset, 0));
+        }
+
         const blockTotalLength = view.getUint32(offset + 4, littleEndian);
 
         // Sanity-check: block length must be at least 12 (type + 2×length)
         // and must not exceed remaining bytes.
         if (blockTotalLength < 12 || offset + blockTotalLength > totalLength) {
-          // If this is the very first block and we haven't set endianness
-          // yet, try the opposite byte order before giving up.
           if (globalHeader === null) {
             throw new Error(
               `Invalid block total length (${blockTotalLength}) at offset ${offset}. ` +
@@ -197,15 +201,7 @@
         // ─ Dispatch on block type ─────────────────────────────────────
         switch (rawBlockType) {
           case BLOCK_TYPE_SHB:
-            ({ littleEndian, versionMajor, versionMinor } =
-              this._parseSHB(view, offset, blockTotalLength));
-
-            // Re-create the DataView – endianness is now known, but
-            // DataView itself is endianness-agnostic; we just store the
-            // flag for subsequent getUint* calls.
-            // (DataView doesn't need re-creation; we just updated the flag.)
-
-            // Reset per-section state.
+            // Reset per-section state (endianness & version already parsed above).
             interfaces = [];
 
             // Populate globalHeader from the first SHB encountered.

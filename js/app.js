@@ -26,6 +26,7 @@
     alertFilter: 'all',     // Current alert severity filter
     
     // Feature instances
+    visualizations: null,
     networkGraph: null,
     geoMap: null,
     streamViewer: null,
@@ -198,6 +199,7 @@
 
   /** Detect file type from buffer */
   function detectFileType(buffer) {
+    if (!buffer || buffer.byteLength < 4) return null;
     const view = new DataView(buffer);
     const magic = view.getUint32(0, true);
 
@@ -332,128 +334,14 @@
 
   /** Main file handling pipeline */
   async function handleFile(file) {
-    state.fileName = file.name;
-    state.fileSize = file.size;
-
     showProgress('Reading file...', 10);
-
     try {
-      // Read file as ArrayBuffer
       const buffer = await file.arrayBuffer();
-      state.fileBuffer = buffer;
-
-      // Detect file type
-      const fileType = detectFileType(buffer);
-      if (!fileType) {
-        hideProgress();
-        alert('Unsupported file format. Please upload a .pcap or .pcapng file.');
-        return;
-      }
-      state.fileType = fileType;
-
-      showProgress('Parsing packets...', 30);
-
-      // Parse with appropriate parser
-      await new Promise(resolve => setTimeout(resolve, 50)); // Let UI update
-
-      let parsed;
-      if (fileType === 'pcap') {
-        const parser = new window.PcapParser();
-        parsed = parser.parse(buffer);
-      } else {
-        const parser = new window.PcapngParser();
-        parsed = parser.parse(buffer);
-      }
-
-      state.globalHeader = parsed.globalHeader;
-      state.rawPackets = parsed.packets;
-
-      showProgress('Decoding protocols...', 50);
-      await new Promise(resolve => setTimeout(resolve, 50));
-
-      // Decode all packets
-      const decoder = new window.ProtocolDecoder();
-      state.decodedPackets = [];
-
-      for (let i = 0; i < state.rawPackets.length; i++) {
-        const raw = state.rawPackets[i];
-        try {
-          const decoded = decoder.decode(raw.data);
-          decoded.index = i;
-          decoded.timestamp = raw.timestamp;
-          decoded.rawLength = raw.originalLength;
-          state.decodedPackets.push(decoded);
-        } catch (err) {
-          // If decoding fails, create a minimal entry
-          state.decodedPackets.push({
-            index: i,
-            timestamp: raw.timestamp,
-            rawLength: raw.originalLength,
-            layers: [],
-            summary: 'Decode error',
-            protocol: 'Unknown',
-            srcIP: '?',
-            dstIP: '?',
-            srcPort: null,
-            dstPort: null,
-            length: raw.originalLength,
-            info: 'Failed to decode packet'
-          });
-        }
-
-        // Progress updates every 500 packets
-        if (i % 500 === 0) {
-          const pct = 50 + Math.floor((i / state.rawPackets.length) * 20);
-          showProgress(`Decoding protocols... (${i}/${state.rawPackets.length})`, pct);
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
-      }
-
-      showProgress('Analyzing threats...', 75);
-      await new Promise(resolve => setTimeout(resolve, 50));
-
-      // Run threat detection
-      const detector = new window.ThreatDetector();
-      state.alerts = detector.analyze(state.decodedPackets);
-
-      showProgress('Rendering UI...', 90);
-      await new Promise(resolve => setTimeout(resolve, 50));
-
-      // Apply initial filter (show all)
-      state.filteredPackets = [...state.decodedPackets];
-
-      // Transition to analysis view
-      dom.uploadZone.style.display = 'none';
-      dom.tabsBar.style.display = 'flex';
-
-      // Update all UI components
-      updateStats();
-      renderPacketTable();
-      renderAlerts();
-      renderProtocolSummary();
-      renderConnections();
-      updateExportPanel();
-      updateBadges();
-      updateSidebarFileInfo();
-
-      // Show dashboard
-      switchTab('dashboard');
-
-      // Render dashboard charts
-      setTimeout(() => {
-        renderDashboardCharts();
-      }, 100);
-
-      hideProgress();
-      updateStatus(`${state.fileName} — ${formatNumber(state.decodedPackets.length)} packets`, true);
-
-      // Save to history
-      saveToHistory();
-
+      await processFile(buffer, file.name, true);
     } catch (err) {
       hideProgress();
-      console.error('Error processing file:', err);
-      alert('Error processing file: ' + err.message);
+      console.error('Error reading file:', err);
+      alert('Error reading file: ' + err.message);
     }
   }
 
@@ -724,42 +612,6 @@
     dom.packetDetailCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  /** Generate hex dump display */
-  function generateHexDump(data) {
-    const lines = [];
-    const maxBytes = Math.min(data.length, 512); // Limit display to 512 bytes
-
-    for (let i = 0; i < maxBytes; i += 16) {
-      const offset = i.toString(16).padStart(8, '0');
-      let hex = '';
-      let ascii = '';
-
-      for (let j = 0; j < 16; j++) {
-        if (i + j < maxBytes) {
-          const byte = data[i + j];
-          hex += byte.toString(16).padStart(2, '0') + ' ';
-          ascii += (byte >= 32 && byte <= 126) ? String.fromCharCode(byte) : '.';
-        } else {
-          hex += '   ';
-          ascii += ' ';
-        }
-        if (j === 7) hex += ' ';
-      }
-
-      lines.push(
-        `<span class="offset">${offset}</span>  ` +
-        `<span class="hex-byte">${hex}</span> ` +
-        `<span class="ascii">${ascii}</span>`
-      );
-    }
-
-    if (data.length > maxBytes) {
-      lines.push(`<span class="offset">... truncated (${data.length - maxBytes} more bytes)</span>`);
-    }
-
-    return lines.join('\n');
-  }
-
   /* ============================================================
      Alerts Rendering
      ============================================================ */
@@ -835,9 +687,16 @@
   /* ============================================================
      Visualization Rendering
      ============================================================ */
+  function getVisualizations() {
+    if (!state.visualizations) {
+      state.visualizations = new window.Visualizations();
+    }
+    return state.visualizations;
+  }
+
   function renderDashboardCharts() {
     if (state.decodedPackets.length === 0) return;
-    const viz = new window.Visualizations();
+    const viz = getVisualizations();
 
     const protocolData = viz.prepareProtocolData(state.decodedPackets);
     viz.renderProtocolDonut('chartProtocolDashboard', protocolData);
@@ -848,7 +707,7 @@
 
   function renderAllCharts() {
     if (state.decodedPackets.length === 0) return;
-    const viz = new window.Visualizations();
+    const viz = getVisualizations();
 
     const protocolData = viz.prepareProtocolData(state.decodedPackets);
     viz.renderProtocolDonut('chartProtocol', protocolData);
@@ -1014,15 +873,6 @@
       if (hasPayload) option.textContent += ' 📄';
       select.appendChild(option);
     });
-    
-    select.addEventListener('change', (e) => {
-      const id = e.target.value;
-      if (!id) return;
-      const stream = state.streams.find(s => s.id === id);
-      if (stream && state.streamViewer) {
-        state.streamViewer.renderStream('streamViewerContainer', stream);
-      }
-    });
   }
 
   /* ============================================================
@@ -1077,15 +927,18 @@
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
-    // Alert filter
-    document.querySelectorAll('.filter-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        state.alertFilter = btn.dataset.severity;
-        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        renderAlertCards(dom.alertsContainer, filterAlertsBySeverity(state.alerts, state.alertFilter));
+    // Stream dropdown selection
+    const streamSelect = document.getElementById('streamSelect');
+    if (streamSelect) {
+      streamSelect.addEventListener('change', (e) => {
+        const id = e.target.value;
+        if (!id) return;
+        const stream = state.streams.find(s => s.id === id);
+        if (stream && state.streamViewer) {
+          state.streamViewer.renderStream('streamViewerContainer', stream);
+        }
       });
-    });
+    }
 
     // Sort headers
     document.querySelectorAll('.packet-table th[data-sort]').forEach(th => {
@@ -1119,8 +972,8 @@
     document.querySelectorAll('[data-severity]').forEach(btn => {
       btn.addEventListener('click', () => {
         state.alertFilter = btn.dataset.severity;
-        document.querySelectorAll('[data-severity]').forEach(b => b.style.borderColor = '');
-        btn.style.borderColor = 'var(--cyan)';
+        document.querySelectorAll('[data-severity]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
         renderAlertCards(dom.alertsContainer, filterAlertsBySeverity(state.alerts, state.alertFilter));
       });
     });
@@ -1292,8 +1145,8 @@
         ? formatDuration((c.lastTs.getTime() - c.firstTs.getTime()) / 1000)
         : '—';
       return `<tr>
-        <td>${c.src}</td><td>${c.dst}</td>
-        <td><span class="protocol-badge protocol-badge--${c.protocol.toLowerCase()}">${c.protocol}</span></td>
+        <td>${escapeHtml(c.src)}</td><td>${escapeHtml(c.dst)}</td>
+        <td><span class="protocol-badge protocol-badge--${escapeHtml(c.protocol.toLowerCase())}">${escapeHtml(c.protocol)}</span></td>
         <td>${formatNumber(c.packets)}</td>
         <td>${formatBytes(c.bytes)}</td>
         <td>${dur}</td>
@@ -1398,19 +1251,19 @@
         const size = CaptureHistory.formatBytes(item.fileSize);
         const protos = (item.protocols || []).slice(0, 4).join(', ');
 
-        return `<div class="history-card" data-history-id="${item.id}">
+        return `<div class="history-card" data-history-id="${escapeHtml(item.id)}">
           <div class="history-card__icon">📄</div>
           <div class="history-card__info">
-            <div class="history-card__name">${item.fileName}</div>
+            <div class="history-card__name">${escapeHtml(item.fileName)}</div>
             <div class="history-card__meta">
               <span>${size}</span>
               <span>${item.packetCount} pkts</span>
               <span class="history-card__alerts ${alertClass}">${alertIcon} ${alertText}</span>
-              ${protos ? `<span>${protos}</span>` : ''}
+              ${protos ? `<span>${escapeHtml(protos)}</span>` : ''}
             </div>
           </div>
           <span class="history-card__time">${time}</span>
-          <button class="history-card__delete" data-delete-id="${item.id}" title="Delete">✕</button>
+          <button class="history-card__delete" data-delete-id="${escapeHtml(item.id)}" title="Delete">✕</button>
         </div>`;
       }).join('');
 
@@ -1450,35 +1303,37 @@
       state.fileName = record.fileName;
       state.fileSize = record.fileSize;
 
-      // Re-process the file using the stored buffer
-      await processFile(state.fileBuffer, state.fileName);
+      // Re-process the file using the stored buffer (without duplicating history entry)
+      await processFile(state.fileBuffer, state.fileName, false);
     } catch (e) {
       console.error('Failed to load from history:', e);
       alert('Failed to load capture: ' + e.message);
     }
   }
 
-  // processFile wrapper that extracts the actual processing from handleFile
-  async function processFile(arrayBuffer, fileName) {
+  // Unified file processing pipeline (used by both upload and history reload)
+  async function processFile(arrayBuffer, fileName, saveHistory = false) {
     try {
       showProgress('Detecting format...', 10);
       state.fileBuffer = arrayBuffer;
       state.fileName = fileName;
       state.fileSize = arrayBuffer.byteLength;
 
-      // Detect format
-      const view = new DataView(arrayBuffer);
-      const magic = view.getUint32(0, false);
+      const fileType = detectFileType(arrayBuffer);
+      if (!fileType) {
+        hideProgress();
+        alert('Unsupported file format. Please upload a .pcap or .pcapng file.');
+        return;
+      }
+      state.fileType = fileType;
 
       let parsed;
-      if (magic === 0x0A0D0D0A) {
-        state.fileType = 'pcapng';
+      if (fileType === 'pcapng') {
         showProgress('Parsing PCAPNG...', 25);
         await new Promise(r => setTimeout(r, 30));
         const parser = new window.PcapngParser();
         parsed = parser.parse(arrayBuffer);
       } else {
-        state.fileType = 'pcap';
         showProgress('Parsing PCAP...', 25);
         await new Promise(r => setTimeout(r, 30));
         const parser = new window.PcapParser();
@@ -1491,30 +1346,43 @@
       showProgress('Decoding protocols...', 50);
       await new Promise(r => setTimeout(r, 30));
 
+      const linkType = (parsed.globalHeader && parsed.globalHeader.network !== undefined)
+        ? parsed.globalHeader.network
+        : 1;
       const decoder = new window.ProtocolDecoder();
-      state.decodedPackets = state.rawPackets.map((raw, i) => {
+      state.decodedPackets = [];
+
+      for (let i = 0; i < state.rawPackets.length; i++) {
+        const raw = state.rawPackets[i];
         try {
-          const decoded = decoder.decode(raw.data);
-          decoded.no = i + 1;
+          const decoded = decoder.decode(raw.data, linkType);
+          decoded.index = i;
           decoded.timestamp = raw.timestamp;
           decoded.rawLength = raw.originalLength;
-          return decoded;
+          state.decodedPackets.push(decoded);
         } catch {
-          return {
-            no: i + 1, timestamp: raw.timestamp,
+          state.decodedPackets.push({
+            index: i,
+            timestamp: raw.timestamp,
             rawLength: raw.originalLength,
             srcIP: '?', dstIP: '?', protocol: 'Unknown',
             layers: [], summary: 'Decode error', info: 'Failed to decode',
             srcPort: null, dstPort: null, length: raw.originalLength,
-          };
+          });
         }
-      });
+
+        if (i % 500 === 0 && i > 0) {
+          const pct = 50 + Math.floor((i / state.rawPackets.length) * 20);
+          showProgress(`Decoding protocols... (${i}/${state.rawPackets.length})`, pct);
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
 
       showProgress('Running threat detection...', 75);
       await new Promise(r => setTimeout(r, 30));
 
       const detector = new window.ThreatDetector();
-      state.alerts = detector.analyze(state.decodedPackets);
+      state.alerts = detector.analyze(state.decodedPackets, state.rawPackets);
 
       showProgress('Rendering UI...', 90);
       await new Promise(r => setTimeout(r, 50));
@@ -1538,6 +1406,10 @@
 
       hideProgress();
       updateStatus(`${state.fileName} — ${formatNumber(state.decodedPackets.length)} packets`, true);
+
+      if (saveHistory) {
+        saveToHistory();
+      }
     } catch (err) {
       hideProgress();
       console.error('Error processing file:', err);

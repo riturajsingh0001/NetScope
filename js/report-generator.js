@@ -108,16 +108,20 @@ class ReportGenerator {
 
   <h2>Threat Assessment</h2>
   ${data.alerts.length === 0 ? '<p>No security threats detected in this capture.</p>' : ''}
-  ${data.alerts.map(a => `
+  ${data.alerts.map(a => {
+    const sev = ['critical', 'high', 'medium', 'low'].includes(a.severity) ? a.severity : 'low';
+    const ips = (a.affectedIPs || []).map(ip => this.escapeHtml(String(ip))).join(', ');
+    return `
     <div class="alert-card">
       <div class="alert-header">
-        <span class="badge badge-${a.severity}">${a.severity}</span>
+        <span class="badge badge-${sev}">${sev}</span>
         <h3 class="alert-title">${this.escapeHtml(a.title)}</h3>
       </div>
       <p class="alert-desc">${this.escapeHtml(a.description)}</p>
-      <div class="alert-meta">Category: ${this.escapeHtml(a.category)} | Affected IPs: ${(a.affectedIPs || []).join(', ')}</div>
+      <div class="alert-meta">Category: ${this.escapeHtml(a.category)} | Affected IPs: ${ips}</div>
     </div>
-  `).join('')}
+  `;
+  }).join('')}
 
   <div class="page-break"></div>
 
@@ -142,7 +146,7 @@ class ReportGenerator {
   <table>
     <tr><th style="width:150px">IP Address</th><th>Activity</th></tr>
     ${(data.topTalkers || []).slice(0, 10).map((t, i, arr) => {
-      const max = arr[0].packetCount;
+      const max = arr[0].packetCount || 1;
       const pct = (t.packetCount / max) * 100;
       return `
       <tr>

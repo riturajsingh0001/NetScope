@@ -157,6 +157,46 @@
     return parts.join('||');
   }
 
+  /**
+   * Find a layer by name in pkt.layers (supports both { name } objects and strings).
+   */
+  function getLayer(pkt, name) {
+    if (!Array.isArray(pkt.layers)) return null;
+    const target = name.toUpperCase();
+    for (const l of pkt.layers) {
+      if (typeof l === 'string' && l.toUpperCase() === target) return { name: l, fields: {} };
+      if (l && typeof l === 'object' && l.name && l.name.toUpperCase() === target) return l;
+    }
+    return null;
+  }
+
+  function hasLayer(pkt, name) {
+    return getLayer(pkt, name) !== null;
+  }
+
+  /**
+   * Extract TCP payload text from a raw packet buffer if available.
+   */
+  function extractTcpPayloadText(pkt, rawPkt) {
+    if (!rawPkt || !rawPkt.data) return '';
+    const buf = rawPkt.data;
+    const linkLen = (pkt._linkHeaderLen !== undefined) ? pkt._linkHeaderLen : 14;
+    if (buf.length < linkLen + 20) return '';
+    const ipHeaderLen = (buf[linkLen] & 0x0f) * 4;
+    if (ipHeaderLen < 20 || buf.length < linkLen + ipHeaderLen + 20) return '';
+    const tcpStart = linkLen + ipHeaderLen;
+    const tcpHeaderLen = ((buf[tcpStart + 12] >> 4) & 0x0f) * 4;
+    const payloadStart = tcpStart + tcpHeaderLen;
+    if (payloadStart >= buf.length) return '';
+    try {
+      return new TextDecoder('utf-8', { fatal: false }).decode(
+        buf.slice(payloadStart, Math.min(buf.length, payloadStart + 4096))
+      );
+    } catch (_) {
+      return '';
+    }
+  }
+
   // ──────────────────────────────────────────────
   // ThreatDetector class
   // ──────────────────────────────────────────────
@@ -182,7 +222,7 @@
      *   length, info, summary
      * @returns {Array<Object>} alerts
      */
-    analyze(decodedPackets) {
+    analyze(decodedPackets, rawPackets = []) {
       // Reset state for a fresh analysis pass
       this._alerts = [];
 
@@ -200,7 +240,7 @@
       this._detectBruteForce(decodedPackets);
       this._detectDataExfiltration(decodedPackets);
       this._detectIcmpTunneling(decodedPackets);
-      this._detectCleartextCredentials(decodedPackets);
+      this._detectCleartextCredentials(decodedPackets, rawPackets);
 
       return this._alerts;
     }
@@ -260,6 +300,13 @@
         const dstPort = toPort(pkt.dstPort);
         if (dstPort === null || !pkt.srcIP || !pkt.dstIP) return;
 
+        // For TCP, ignore ACK/SYN-ACK packets so server responses to ephemeral
+        // client ports are not misclassified as a port scan.
+        const tcpLayer = getLayer(pkt, 'TCP');
+        if (tcpLayer && tcpLayer.fields && tcpLayer.fields.flags && tcpLayer.fields.flags.ACK) {
+          return;
+        }
+
         const key = mapKey(pkt.srcIP, pkt.dstIP);
         if (!pairMap.has(key)) {
           pairMap.set(key, { srcIP: pkt.srcIP, dstIP: pkt.dstIP, ports: new Set(), indices: [] });
@@ -312,15 +359,22 @@
         if (!pkt.srcIP || !pkt.dstIP) return;
 
         const proto = (pkt.protocol || '').toUpperCase();
-        const info  = (pkt.info || '') + ' ' + (pkt.summary || '');
-        const infoUpper = info.toUpperCase();
-
-        // Heuristic: detect TCP SYN and SYN-ACK from packet info / layers
-        const isTCP = proto === 'TCP' || (pkt.layers && pkt.layers.includes('TCP'));
+        const tcpLayer = getLayer(pkt, 'TCP');
+        const isTCP = proto === 'TCP' || tcpLayer !== null;
         if (!isTCP) return;
 
-        const isSynAck = /SYN.?ACK|SYN,\s*ACK|\bSA\b/.test(infoUpper);
-        const isSyn    = !isSynAck && /\bSYN\b|\[S\]/.test(infoUpper);
+        let isSynAck = false;
+        let isSyn = false;
+        if (tcpLayer && tcpLayer.fields && tcpLayer.fields.flags) {
+          const f = tcpLayer.fields.flags;
+          isSynAck = !!(f.SYN && f.ACK);
+          isSyn = !!(f.SYN && !f.ACK);
+        } else {
+          const info = (pkt.info || '') + ' ' + (pkt.summary || '');
+          const infoUpper = info.toUpperCase();
+          isSynAck = /SYN.?ACK|SYN,\s*ACK|\bSA\b/.test(infoUpper);
+          isSyn = !isSynAck && /\bSYN\b|\[S\]/.test(infoUpper);
+        }
 
         if (isSyn) {
           const key = mapKey(pkt.srcIP, pkt.dstIP);
@@ -388,7 +442,7 @@
         const proto = (pkt.protocol || '').toUpperCase();
         const isDNS =
           proto === 'DNS' ||
-          (pkt.layers && (pkt.layers.includes('DNS') || pkt.layers.includes('dns'))) ||
+          hasLayer(pkt, 'DNS') ||
           toPort(pkt.dstPort) === 53 ||
           toPort(pkt.srcPort) === 53;
 
@@ -554,7 +608,7 @@
         const proto = (pkt.protocol || '').toUpperCase();
         const isARP =
           proto === 'ARP' ||
-          (pkt.layers && (pkt.layers.includes('ARP') || pkt.layers.includes('arp')));
+          hasLayer(pkt, 'ARP');
 
         if (!isARP) return;
 
@@ -631,6 +685,14 @@
         const dstPort = toPort(pkt.dstPort);
         if (dstPort === null || !BRUTE_FORCE_PORTS.has(dstPort)) return;
         if (!pkt.srcIP || !pkt.dstIP) return;
+
+        // For TCP, only count new connection attempts (SYN without ACK)
+        // so normal established sessions don't trigger false positives.
+        const tcpLayer = getLayer(pkt, 'TCP');
+        if (tcpLayer && tcpLayer.fields && tcpLayer.fields.flags) {
+          const f = tcpLayer.fields.flags;
+          if (!f.SYN || f.ACK) return;
+        }
 
         const key = mapKey(pkt.srcIP, pkt.dstIP, String(dstPort));
         if (!bfMap.has(key)) {
@@ -745,7 +807,7 @@
         const proto = (pkt.protocol || '').toUpperCase();
         const isICMP =
           proto === 'ICMP' || proto === 'ICMPV6' ||
-          (pkt.layers && (pkt.layers.includes('ICMP') || pkt.layers.includes('icmp')));
+          hasLayer(pkt, 'ICMP');
 
         if (!isICMP) return;
 
@@ -760,11 +822,10 @@
         }
 
         // Oversized payload check
-        // Standard ICMP echo payload is typically ≤ 64 bytes; the full IP
-        // packet will be larger, but we use the packet's reported length as
-        // a heuristic. Subtract typical IP (20) + ICMP (8) headers.
+        // Subtract link header (default 14B Ethernet) + IP (20B) + ICMP (8B)
         const pktLength = Number(pkt.length) || 0;
-        const estimatedPayload = Math.max(0, pktLength - 28); // 20 IP + 8 ICMP header
+        const linkLen = (pkt._linkHeaderLen !== undefined) ? pkt._linkHeaderLen : 14;
+        const estimatedPayload = Math.max(0, pktLength - (linkLen + 28));
         if (estimatedPayload > THRESHOLD_ICMP_PAYLOAD) {
           oversizedPackets.push({
             idx, srcIP: pkt.srcIP, dstIP: pkt.dstIP,
@@ -842,7 +903,7 @@
      *   • FTP USER / PASS commands
      *   • Telnet login patterns
      */
-    _detectCleartextCredentials(packets) {
+    _detectCleartextCredentials(packets, rawPackets = []) {
       // Patterns we search for (case-insensitive)
       const patterns = [
         {
@@ -880,13 +941,35 @@
       const hits = []; // { idx, srcIP, dstIP, matchLabel, matchedText }
 
       packets.forEach((pkt, idx) => {
-        const infoStr = (pkt.info || '') + ' ' + (pkt.summary || '');
-        if (!infoStr || infoStr.trim().length === 0) return;
+        // Check HTTP layer headers directly if decoded
+        const httpLayer = getLayer(pkt, 'HTTP');
+        if (httpLayer && httpLayer.fields && httpLayer.fields.headers) {
+          for (const [hk, hv] of Object.entries(httpLayer.fields.headers)) {
+            if (hk.toLowerCase() === 'authorization' && /^Basic\s+/i.test(hv)) {
+              hits.push({
+                idx,
+                srcIP: pkt.srcIP,
+                dstIP: pkt.dstIP,
+                matchLabel: 'HTTP Basic Authentication',
+                service: 'HTTP',
+                matchedText: `${hk}: ${hv}`
+              });
+            }
+          }
+        }
+
+        // Combine info/summary with raw TCP payload text for FTP/Telnet/HTTP
+        const payloadText = extractTcpPayloadText(pkt, rawPackets[idx]);
+        const searchStr = (pkt.info || '') + '\n' + (pkt.summary || '') + '\n' + payloadText;
+        if (!searchStr.trim()) return;
 
         const srcPort = toPort(pkt.srcPort);
         const dstPort = toPort(pkt.dstPort);
 
         for (const pat of patterns) {
+          // Skip HTTP Basic if already matched via HTTP layer above
+          if (pat.service === 'HTTP' && httpLayer) continue;
+
           // If a port filter is defined, at least one of src/dst must match
           if (pat.portFilter) {
             const portMatch = pat.portFilter.some(
@@ -895,7 +978,7 @@
             if (!portMatch) continue;
           }
 
-          const match = infoStr.match(pat.regex);
+          const match = searchStr.match(pat.regex);
           if (match) {
             hits.push({
               idx,
